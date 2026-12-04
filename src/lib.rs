@@ -50,11 +50,12 @@ pub enum Error {
     CoreMethods(#[from] CoreMethodsError),
     #[error("Signature error")]
     Signature(#[from] signature::Error),
-    #[error("Fs error")]
-    FsError(#[from] std::io::Error),
+    /// IO failed: the replication connection's (such as its peer going away) or storage's.
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("Invalid primary key")]
     InvalidPrimaryKey,
-    #[error("Fs error")]
+    #[error("could not build the corestore: {0}")]
     BuilderError(#[from] CorestoreBuilderError),
     #[error("Could not build corestore because a primary key value was provided, but one already exists on disk at [{0}]")]
     PrimaryKeyConflict(String),
