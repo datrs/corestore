@@ -96,7 +96,7 @@ unsafe fn derive_seed(
         32,
     );
     if ret != 0 {
-        return Err(Error::LibSodiumGenericHashError(ret));
+        return Err(Error::LibSodiumGenericHash(ret));
     }
     Ok(out)
 }

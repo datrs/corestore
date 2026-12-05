@@ -56,15 +56,15 @@ pub enum Error {
     #[error("Invalid primary key")]
     InvalidPrimaryKey,
     #[error("could not build the corestore: {0}")]
-    BuilderError(#[from] CorestoreBuilderError),
+    Builder(#[from] CorestoreBuilderError),
     #[error("Could not build corestore because a primary key value was provided, but one already exists on disk at [{0}]")]
     PrimaryKeyConflict(String),
     #[error("libsodium's generichash function did not return `0`. Got: {0}")]
-    LibSodiumGenericHashError(i32),
+    LibSodiumGenericHash(i32),
     #[error("libsodium's sign_seed_keypair function did not return `0`. Got: {0}")]
     LibSodiumSignSeedKeypair(i32),
     #[error("error reading dirs {0}")]
-    ReadDirError(std::io::Error),
+    ReadDir(std::io::Error),
     /// Opening a core failed. Everyone who asked for the core while it was opening gets the
     /// same error, so it is shared.
     #[error("error opening core: {0}")]

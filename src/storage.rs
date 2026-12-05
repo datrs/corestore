@@ -28,7 +28,7 @@ fn permissive_get_dirs<P: AsRef<Path> + std::fmt::Debug + Clone>(path: P) -> Vec
     let entries = match read_dir(&path) {
         Ok(x) => x,
         Err(e) => {
-            return vec![Err(Error::ReadDirError(e))];
+            return vec![Err(Error::ReadDir(e))];
         }
     };
 
@@ -43,7 +43,7 @@ fn permissive_get_dirs<P: AsRef<Path> + std::fmt::Debug + Clone>(path: P) -> Vec
             }
             Err(e) => {
                 error!("Could not ready entry, got error [{e:?}]");
-                out.push(Err(Error::ReadDirError(e)));
+                out.push(Err(Error::ReadDir(e)));
             }
         }
     }

@@ -5,10 +5,7 @@ edition = "2021"
 
 [dependencies]
 tracing = "0.1.40"
-random-access-storage = "5"
 thiserror = "1.0.64"
-random-access-memory = { version = "3.0.0" }
-random-access-disk = { version = "3.0.1", default-features = false, features = ["sparse", "tokio"] }
 tokio = { version = "1.40.0", features = ["macros", "test-util"] }
 data-encoding = "2.6.0"
 libsodium-sys-stable = "1.21.2"
