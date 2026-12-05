@@ -59,7 +59,7 @@
  *
  * Some of these are redundant so implementing all is probably the wrong thing.
  *
-*/
+ */
 use crate::{Error, Namespace, PrimaryKey, Result};
 use hypercore::{PartialKeypair, SigningKey, VerifyingKey};
 pub const DEFAULT_NAMESPACE: Namespace = [0; 32];

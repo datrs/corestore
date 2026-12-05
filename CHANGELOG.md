@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `Corestore` uses a `std::sync::RwLock` instead of `tokio::sync::RwLock`. Nothing holds it while a core is being created.
 - `Corestore::verifying_key_from_discovery_key` is no longer `async`.
+- No longer depends on `hypercore_handshake` directly; `CipherTrait` comes from hypercore's
+  re-export, `hypercore::hypercore_handshake`.
 
 ### Fixed
 

@@ -13,13 +13,7 @@ use crate::{Error, PrimaryKey, Result, CORES_DIR_NAME, PRIMARY_KEY_FILE_NAME};
 pub(crate) fn get_storage_root<T: Into<StorageId>>(to_id: T) -> PathBuf {
     let id: StorageId = to_id.into();
 
-    format!(
-        "{CORES_DIR_NAME}/{}/{}/{}",
-        &id.0[0..2],
-        &id.0[2..4],
-        id.0
-    )
-    .into()
+    format!("{CORES_DIR_NAME}/{}/{}/{}", &id.0[0..2], &id.0[2..4], id.0).into()
 }
 
 fn generate_primary_key() -> PrimaryKey {

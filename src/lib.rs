@@ -23,9 +23,9 @@ use std::{
 use storage::StorageKind;
 
 use hypercore::{
-    replication::CoreMethodsError, Hypercore, HypercoreError, PartialKeypair, VerifyingKey,
+    hypercore_handshake::CipherTrait, replication::CoreMethodsError, Hypercore, HypercoreError,
+    PartialKeypair, VerifyingKey,
 };
-use hypercore_handshake::CipherTrait;
 
 pub use builder::{CorestoreBuilder, CorestoreBuilderError};
 pub use replicate::CorestoreConnection;
@@ -327,10 +327,12 @@ impl Corestore {
 #[cfg(test)]
 mod test {
     use super::{storage::get_storage_root, *};
-    use hypercore::GetOptions;
-    use hypercore_handshake::{
-        state_machine::{hc_specific::generate_keypair, SecStream},
-        Cipher,
+    use hypercore::{
+        hypercore_handshake::{
+            state_machine::{hc_specific::generate_keypair, SecStream},
+            Cipher,
+        },
+        GetOptions,
     };
     use std::time::Duration;
     use tokio_util::compat::TokioAsyncReadCompatExt;
@@ -607,8 +609,12 @@ mod test {
         foo_a.append(b"foo hello").await?;
         bar_a.append(b"bar hello").await?;
 
-        let foo_b = cs_b.get_from_verifying_key(&foo_a.key_pair().public).await?;
-        let bar_b = cs_b.get_from_verifying_key(&bar_a.key_pair().public).await?;
+        let foo_b = cs_b
+            .get_from_verifying_key(&foo_a.key_pair().public)
+            .await?;
+        let bar_b = cs_b
+            .get_from_verifying_key(&bar_a.key_pair().public)
+            .await?;
 
         // Only one connection for both cores.
         tokio::spawn(cs_a.replicate(a));

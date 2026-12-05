@@ -15,8 +15,7 @@ use std::{
 };
 
 use futures::{stream::FuturesUnordered, Stream};
-use hypercore::VerifyingKey;
-use hypercore_handshake::CipherTrait;
+use hypercore::{hypercore_handshake::CipherTrait, VerifyingKey};
 use hypercore_protocol::{Event, Protocol};
 use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream};
 use tracing::{trace, warn};
