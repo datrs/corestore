@@ -1,19 +1,47 @@
-`Corestore` is a way to create and manage collections of related [`Hypercore`s](https://github.com/datrs/hypercore).
+# corestore
 
-Just like [corestore](https://github.com/holepunchto/corestore) but for for Rust.
+[![crates.io](https://img.shields.io/crates/v/corestore.svg)](https://crates.io/crates/corestore)
+[![docs.rs](https://docs.rs/corestore/badge.svg)](https://docs.rs/corestore)
 
-## TODO
+Create and manage collections of related [Hypercores](https://crates.io/crates/hypercore), and
+replicate them all over one connection. The Rust counterpart of JavaScript's
+[corestore](https://github.com/holepunchto/corestore), with the same on-disk layout.
 
-- [x] persisted get/set by key for disk
-- [x] get/set for ram
-- [x] match JS disk output
-- [x] get/set by name for disk
-- [x] replication
-- [ ] [namespacing](https://github.com/holepunchto/corestore/tree/main?tab=readme-ov-file#const-store--storenamespacename)
-- [ ] handle channel & protocol close correctly
+## Example
 
-# Usage
+```rust
+use corestore::Corestore;
 
-## Releasing
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), corestore::Error> {
+    let store = Corestore::new_mem().await;
 
-* Releasing run `cargo release  ... `
+    // A named core is created on first use, with a key pair derived from the store's primary
+    // key and the name.
+    let feed = store.get_from_name("my-feed").await?;
+    feed.append(b"hello").await?;
+    assert_eq!(feed.get(0).await?, Some(b"hello".to_vec()));
+
+    // The same name always gives the same core.
+    let same_feed = store.get_from_name("my-feed").await?;
+    assert_eq!(same_feed.key_pair().public, feed.key_pair().public);
+    Ok(())
+}
+```
+
+- `Corestore::new_disk(path)` keeps the store on disk. Reopening the path restores its primary
+  key, so named cores keep their identity across restarts.
+- `get_from_verifying_key` opens someone else's core, read-only.
+- `replicate(stream)` replicates every core in the store, including ones opened later, over one
+  encrypted connection (a `hypercore::hypercore_handshake` `CipherTrait` stream). Poll the
+  returned `CorestoreConnection` to drive it.
+
+## Status
+
+Get and create cores by name or key, in memory or on disk (matching JS's disk output), and
+replicate them. Not yet implemented:
+[namespaces](https://github.com/holepunchto/corestore#const-store--storenamespacename).
+
+## License
+
+MIT OR Apache-2.0
