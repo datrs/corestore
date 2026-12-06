@@ -141,7 +141,6 @@ impl StorageKind {
     ///  if `pk` provided, write it to disk
     ///  else generate new primary key and write to disk
     ///
-    ///
     pub fn get_or_create_primary_key(&self, pk: &Option<PrimaryKey>) -> Result<PrimaryKey> {
         Ok(match self {
             // Mem: use provided primary key or generate a new one
