@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased] - ReleaseDate
 
+### Added
+
+### Changed
+
+### Fixed
+
+### Removed
+
+
+
+## [0.1.0] - 2026-12-06
+
 The first release.
 
 ### Added
@@ -33,4 +45,5 @@ The first release.
   `replicate` implement `hypercore::hypercore_handshake::CipherTrait`.
 
 <!-- next-url -->
-[Unreleased]: https://github.com/cowlicks/corestore/compare/e021522c1663...HEAD
+[Unreleased]: https://github.com/cowlicks/corestore/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/cowlicks/corestore/compare/e021522c1663...v0.1.0
