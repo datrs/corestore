@@ -12,25 +12,20 @@ libsodium-sys-stable = "1.21.2"
 signature = "2.2.0"
 rand = "0.8.5"
 derive_builder = "0.20.2"
-futures-lite = "2.3.0"
 futures = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"] }
 delegate = "0.13.1"
 
 [dependencies.hypercore]
-version = "0.17.0-alpha.1"
+version = "0.17.0-alpha.2"
 default-features = false
 features = ["sparse"]
 
 [dependencies.hypercore-protocol]
-version = "0.7.2"
+version = "0.8.0"
 
 [dev-dependencies]
 rusty_nodejs_repl = "0.2.1"
 tempfile = "3.10.0"
 tokio-util = { version = "0.7", features = ["compat"] }
 uint24le_framing = "0.2.0"
-
-# The local core, for `Hypercore::get_with_options` (unreleased). Drop once it is released.
-[patch.crates-io]
-hypercore = { path = "../core" }
