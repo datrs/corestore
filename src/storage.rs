@@ -5,7 +5,7 @@ use std::{
 
 use hypercore::{Hypercore, HypercoreBuilder, PartialKeypair, Storage, VerifyingKey};
 use hypercore_protocol::discovery_key;
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::SysRng, TryRng};
 use tracing::error;
 
 use crate::{Error, PrimaryKey, Result, CORES_DIR_NAME, PRIMARY_KEY_FILE_NAME};
@@ -17,9 +17,10 @@ pub(crate) fn get_storage_root<T: Into<StorageId>>(to_id: T) -> PathBuf {
 }
 
 fn generate_primary_key() -> PrimaryKey {
-    let mut csprng = OsRng;
     let mut primary_key = [0u8; 32];
-    csprng.fill_bytes(&mut primary_key);
+    SysRng
+        .try_fill_bytes(&mut primary_key)
+        .expect("the OS random number generator failed while generating the primary key");
     primary_key
 }
 

@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Bump `rand` to 0.10, `thiserror` to 2 and other dependencies.
+
 ### Fixed
 
 ### Removed
