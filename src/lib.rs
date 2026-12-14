@@ -48,8 +48,6 @@ pub enum Error {
     Hypercore(#[from] HypercoreError),
     #[error("error from hypercore CoreMethods: {0}")]
     CoreMethods(#[from] CoreMethodsError),
-    #[error("Signature error")]
-    Signature(#[from] signature::Error),
     /// IO failed: the replication connection's (such as its peer going away) or storage's.
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
@@ -69,6 +67,8 @@ pub enum Error {
     /// same error, so it is shared.
     #[error("error opening core: {0}")]
     Opening(Arc<Error>),
+    #[error("error from Ed25519 signature: {0}")]
+    Ed25519Signature(#[from] hypercore::SignatureError),
 }
 
 type Result<T> = std::result::Result<T, Error>;

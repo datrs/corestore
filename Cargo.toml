@@ -9,30 +9,29 @@ documentation = "https://docs.rs/corestore"
 readme = "README.md"
 
 [dependencies]
-tracing = "0.1.40"
-thiserror = "1.0.64"
+tracing = "0.1.45"
+thiserror = "2.0.21"
 # The store's event broadcast.
-tokio = { version = "1.40.0", features = ["sync"] }
-data-encoding = "2.6.0"
-libsodium-sys-stable = "1.21.2"
-signature = "2.2.0"
-rand = "0.8.5"
+tokio = { version = "1.54.2", features = ["sync"] }
+data-encoding = "2.11.1"
+libsodium-sys-stable = "1.24.8"
+rand = "0.10.5"
 derive_builder = "0.20.2"
 futures = "0.3"
 tokio-stream = { version = "0.1", features = ["sync"] }
-delegate = "0.13.1"
+delegate = "0.13.5"
 
 [dependencies.hypercore]
-version = "0.17.0-alpha.2"
+version = "0.17.0-alpha.3"
 default-features = false
 features = ["sparse"]
 
 [dependencies.hypercore-protocol]
-version = "0.8.0"
+version = "0.9.0"
 
 [dev-dependencies]
-tokio = { version = "1.40.0", features = ["macros", "rt", "io-util", "test-util"] }
-rusty_nodejs_repl = "0.2.1"
-tempfile = "3.10.0"
+tokio = { version = "1.54.2", features = ["macros", "rt", "io-util", "test-util"] }
+rusty_nodejs_repl = "0.5.0"
+tempfile = "3.27.0"
 tokio-util = { version = "0.7", features = ["compat"] }
-uint24le_framing = "0.2.0"
+uint24le_framing = "0.2.1"
