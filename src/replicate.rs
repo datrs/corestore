@@ -7,7 +7,6 @@
 //! connection instead of needing one connection per core.
 
 use std::{
-    collections::HashSet,
     future::Future,
     io,
     pin::Pin,
@@ -15,8 +14,8 @@ use std::{
 };
 
 use futures::{stream::FuturesUnordered, Stream};
-use hypercore::{hypercore_handshake::CipherTrait, VerifyingKey};
-use hypercore_protocol::{Event, Protocol};
+use hypercore::hypercore_handshake::CipherTrait;
+use hypercore_protocol::{Event, Key, Protocol};
 use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream};
 use tracing::{trace, warn};
 
@@ -28,7 +27,7 @@ type BoxAttachFuture = Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>;
 /// Drives replication for every core in a [`Corestore`] over one physical connection.
 ///
 /// Every core in the store is attached once the handshake completes. Cores opened later (via
-/// [`Corestore::get_from_name`]/[`Corestore::get_from_verifying_key`]) are attached as soon as
+/// [`Corestore::get_from_name`]/[`Corestore::get_from_key`]) are attached as soon as
 /// they are added, and a core the *remote* peer opens that we also have locally as soon as its
 /// `DiscoveryKey` announcement arrives. Resolves once the underlying connection closes.
 ///
@@ -39,7 +38,6 @@ pub struct CorestoreConnection {
     store: Corestore,
     protocol: Protocol,
     handshake_done: bool,
-    opened: HashSet<VerifyingKey>,
     pending_opens: FuturesUnordered<BoxIoFuture>,
     active: FuturesUnordered<BoxAttachFuture>,
     /// The store's events, subscribed to as soon as this connection exists.
@@ -49,7 +47,6 @@ pub struct CorestoreConnection {
 impl std::fmt::Debug for CorestoreConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CorestoreConnection")
-            .field("opened_count", &self.opened.len())
             .field("active_count", &self.active.len())
             .finish_non_exhaustive()
     }
@@ -62,26 +59,23 @@ impl CorestoreConnection {
             store,
             protocol: Protocol::new(Box::new(stream)),
             handshake_done: false,
-            opened: HashSet::new(),
             pending_opens: FuturesUnordered::new(),
             active: FuturesUnordered::new(),
             store_events,
         }
     }
 
-    /// Open a channel for the core with this key, unless this connection already has one.
-    fn open_core(&mut self, vk: VerifyingKey) {
-        if self.opened.insert(vk) {
-            trace!(?vk, "corestore: opening channel for core");
-            self.pending_opens
-                .push(Box::pin(self.protocol.open(vk.to_bytes())));
-        }
+    /// Open a channel for the core with this key. Does nothing if it has one already. One that the
+    /// remote refused, for lack of the core, is opened again once the remote asks for it.
+    fn open_core(&mut self, key: Key) {
+        trace!(key = %data_encoding::HEXLOWER.encode(&key), "corestore: opening channel for core");
+        self.pending_opens.push(Box::pin(self.protocol.open(key)));
     }
 
-    /// Open every core in the store that this connection doesn't have yet.
+    /// Open a channel for every core in the store.
     fn open_every_core(&mut self) {
-        for vk in self.store.verifying_keys() {
-            self.open_core(vk);
+        for key in self.store.keys() {
+            self.open_core(key);
         }
     }
 
@@ -91,8 +85,7 @@ impl CorestoreConnection {
             return;
         }
         match event {
-            Ok(CorestoreEvents::CoreAdded(vk)) => self.open_core(vk),
-            Ok(CorestoreEvents::Shutdown) => {}
+            Ok(CorestoreEvents::CoreAdded(key)) => self.open_core(key),
             Err(BroadcastStreamRecvError::Lagged(missed)) => {
                 warn!(
                     missed,
@@ -113,19 +106,19 @@ impl CorestoreConnection {
                 // The remote opened a channel for a core we may have locally but haven't
                 // opened on this connection yet (e.g. we only just learned this key
                 // ourselves via a `keys`-core-style discovery flow).
-                if let Some(vk) = self.store.verifying_key_from_discovery_key(&dk) {
-                    self.open_core(vk);
+                if let Some(key) = self.store.key_from_discovery_key(&dk) {
+                    self.open_core(key);
                 }
             }
             Event::Channel(channel) => {
                 let dk = *channel.discovery_key();
                 let store = self.store.clone();
                 self.active.push(Box::pin(async move {
-                    let Some(vk) = store.verifying_key_from_discovery_key(&dk) else {
+                    let Some(key) = store.key_from_discovery_key(&dk) else {
                         warn!("channel opened for a discovery key with no matching core");
                         return Ok(());
                     };
-                    let core = store.get_from_verifying_key(&vk).await?;
+                    let core = store.get_from_key(&key).await?;
                     Ok(core.attach_channel(channel).await?)
                 }));
             }

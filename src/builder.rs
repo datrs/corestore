@@ -1,10 +1,11 @@
 use delegate::delegate;
-use hypercore::Hypercore;
-use hypercore_protocol::DiscoveryKey;
+use hypercore_protocol::{DiscoveryKey, Key};
 use std::sync::Arc;
 
-use crate::{events::Events, storage::StorageKind, CoreCache, Corestore, Error, PrimaryKey};
-use hypercore::VerifyingKey;
+use crate::{
+    events::Events, keys::DEFAULT_NAMESPACE, storage::StorageKind, CoreCache, Corestore, Error,
+    PrimaryKey,
+};
 use std::sync::RwLock;
 
 #[derive(Debug, derive_builder::Builder)]
@@ -41,11 +42,12 @@ impl CorestoreBuilder {
             core_cache: self.core_cache.unwrap_or_default(),
         };
         for existing_core in cs.storage.load_existing_cores().await? {
-            let vk = existing_core.key_pair().public;
-            cs.insert_core_into_cache(vk, existing_core);
+            cs.core_cache
+                .insert_ready(existing_core.key(), existing_core);
         }
         Ok(Corestore {
             corestore: Arc::new(RwLock::new(cs)),
+            namespace: DEFAULT_NAMESPACE,
             events,
         })
     }
@@ -54,13 +56,9 @@ impl CorestoreBuilder {
 impl InnerCorstore {
     delegate! {
         to self.core_cache {
-            pub fn verifying_key_from_discovery_key(&self, dk: &DiscoveryKey) -> Option<VerifyingKey>;
-            pub fn verifying_keys(&self) -> Vec<VerifyingKey>;
+            pub fn key_from_discovery_key(&self, dk: &DiscoveryKey) -> Option<Key>;
+            pub fn keys(&self) -> Vec<Key>;
         }
-    }
-
-    fn insert_core_into_cache(&mut self, vk: VerifyingKey, core: Hypercore) {
-        self.core_cache.insert_ready(vk, core)
     }
 
     pub(crate) fn primary_key(&self) -> PrimaryKey {

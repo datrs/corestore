@@ -11,11 +11,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Corestore::namespace`, JS `store.namespace(name)`: the same store with names of its own.
+- `Corestore::get_from_manifest` opens the core with a given manifest, writable with its signer's
+  key pair, like JS `store.get({ manifest, keyPair })`.
+- `Error::OpenedReadOnly`, when a core is asked for with its secret key but the store already has
+  it as a read-only replica. It used to be returned as it was.
+- Tests against JS corestore 7.11.0 (`tests/js_corestore.rs`): the same names and namespaces give
+  the same cores, and the two replicate both ways.
+
 ### Changed
+
+- **Breaking:** named cores are the ones JS corestore 7 makes: a core's key is the hash of its
+  manifest, not its public key. The same name gives another, empty core than in 0.2.0. Cores
+  already on disk are still opened by the key they had.
+- **Breaking:** cores are identified by key (`[u8; 32]`) rather than `VerifyingKey`.
+  `get_from_verifying_key` is now `get_from_key`, `verifying_key_from_discovery_key` is
+  `key_from_discovery_key`, and `CorestoreEvents::CoreAdded` holds the key.
 
 ### Fixed
 
+- A core the remote did not have when we connected, and opened later, never replicated on that
+  connection.
+- A core directory left empty by an interrupted creation got a core with a random key when the
+  store was next opened.
+
 ### Removed
+
+- `CorestoreEvents::Shutdown`, which was never sent.
 
 
 

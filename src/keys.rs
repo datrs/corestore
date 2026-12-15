@@ -1,69 +1,15 @@
-/*
- * Keys:
- * We a bunch of names for related things:
- * - `hc::PartialKeypair` ({ public: VerifyingKey, secret: SigningKey })
- * - `hc::SigningKey` (from ed25519::SigningKey`)
- * - `hc::VerifyingKey` (from ed25519::VerifyingKey`)
- * - `hc::SecretKey` (from ed25519::SecretKey`) only used in proto
- * - `corestore::PrimaryKey`
- * - `proto::protocol::DiscoveryKey`
- * - `proto::protocol::Key`
- * - `proto::protocol::RemotePublicKey`
- * first notice:
- * ```
- * PartialKeypair {
- *  public: VerifyingKey,
- *  secret: Option<SigningKey>,
- * }
- * ```
- * When `PartialKeypair::secret.is_some()` you can write to a core, when it `is_none()` you are a
- * reader. But use still use the `PartialKeypair` to verify data.
- *
- * also `VerifyingKey` impls `From<&SigningKey>`. So the full `PartialKeypair` can be defined from
- * a `SigningKey`.
- *
- * What is a `PrimaryKey`. It is just 32 cyptograpically random bytes.
- * It is used to derive the `SigningKey` for each new hypercore the corestore has
- *
- * We use `PrimaryKey` to deterministically derive new `PartialKeypair`'s.
- * see [`create_key_pair`]
- *
- * `DiscoveryKey` is derived from `VerifyingKey`:
- * ```
- * hypercore_protocol::discovery_key(verifying_key.as_bytes())
- * ```
- * where it is basically just hashed
- *
- * there is also the `id` of a hypercore that corestore uses as the name of the directory the
- * hypercore data is stored in.
- *
- *
- * What is `Key`?
- * it seems like it is a shared secret that is used to initiate a connection with a remote
- * hypercore.
- * created as [0u8;32] in proto/benches/pipe.rs???
- * it is `DiscoveryKey` bytes in proto/examples/replication.rs
- * So it seems like it is derived arbitrarily.
- * What does js use for this "key"?
- *
- * So keys are all derived from primary key like:
- * ```
- * PrimaryKey (+ name) -> SigningKey -> VerifyingKey & PartialKeypair -> DiscoveryKey
- *
- * TODO we need some methods to make handling keys easier. Probably something like:
- * fn (PrimaryKey, name: &str) -> SigningKey
- * impl Frome<PartialKeypair> for DiscoveryKey
- * impl Frome<SigningKey> for PartialKeypair
- * impl Frome<SigningKey> for VerifyingKey
- * impl Frome<VerifyingKey> for DiscoveryKey
- *
- * Some of these are redundant so implementing all is probably the wrong thing.
- *
- */
+//! How a store's keys are derived, as in JS corestore:
+//!
+//! ```text
+//! PrimaryKey + namespace + name -> key pair -> Manifest -> core key -> DiscoveryKey
+//! ```
+//!
+//! A core's key is the hash of its manifest, which names the key pair's public key as the core's
+//! one signer. The discovery key is the core key hashed, and names the core's storage directory.
 use crate::{Error, Namespace, PrimaryKey, Result};
 use hypercore::{PartialKeypair, SigningKey, VerifyingKey};
 pub const DEFAULT_NAMESPACE: Namespace = [0; 32];
-const SEED_SIZE: usize = 32;
+const HASH_SIZE: usize = 32;
 const SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES: usize = 32;
 const SODIUM_CRYPTO_SIGN_SECRETKEYBYTES: usize = 64;
 
@@ -75,30 +21,40 @@ const NS: [u8; 32] = [
     235, 236, 237, 3, 21, 23, 67, 39, 13, 239, 41,
 ];
 
-unsafe fn derive_seed(
-    primary_key: PrimaryKey,
-    namespace: &Namespace,
-    name: &str,
-) -> Result<Vec<u8>> {
-    let mut out = vec![0; SEED_SIZE];
-    let mut input = Vec::new();
-    let name_bytes: Vec<u8> = name.into();
-    input.extend_from_slice(&NS);
-    input.extend_from_slice(namespace);
-    input.extend_from_slice(&name_bytes);
-
-    let ret = libsodium_sys::crypto_generichash(
-        out.as_mut_ptr(),
-        SEED_SIZE,
-        input.as_mut_ptr(),
-        input.len() as u64,
-        primary_key.as_ptr(),
-        32,
-    );
+/// BLAKE2b-256 of the concatenated `inputs`, keyed if there is a `key`.
+fn hash(inputs: &[&[u8]], key: Option<&[u8; 32]>) -> Result<[u8; HASH_SIZE]> {
+    let input = inputs.concat();
+    let mut out = [0; HASH_SIZE];
+    let (key_pointer, key_length) = key.map_or((std::ptr::null(), 0), |k| (k.as_ptr(), k.len()));
+    // SAFETY: each pointer is valid for the length passed with it, and libsodium allows a null
+    // key of length 0.
+    let ret = unsafe {
+        libsodium_sys::crypto_generichash(
+            out.as_mut_ptr(),
+            out.len(),
+            input.as_ptr(),
+            input.len() as u64,
+            key_pointer,
+            key_length,
+        )
+    };
     if ret != 0 {
         return Err(Error::LibSodiumGenericHash(ret));
     }
     Ok(out)
+}
+
+/// The namespace called `name` inside the namespace `parent`. JS `generateNamespace`.
+pub(crate) fn child_namespace(parent: &Namespace, name: &str) -> Result<Namespace> {
+    hash(&[parent, name.as_bytes()], None)
+}
+
+fn derive_seed(
+    primary_key: PrimaryKey,
+    namespace: &Namespace,
+    name: &str,
+) -> Result<[u8; HASH_SIZE]> {
+    hash(&[&NS, namespace, name.as_bytes()], Some(&primary_key))
 }
 
 pub fn key_pair_from_name(
@@ -108,17 +64,18 @@ pub fn key_pair_from_name(
 ) -> Result<PartialKeypair> {
     let mut public_key: Vec<u8> = vec![0; SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES];
     let mut secret_key: Vec<u8> = vec![0; SODIUM_CRYPTO_SIGN_SECRETKEYBYTES];
-    unsafe {
-        let seed = derive_seed(primary_key, namespace, name)?;
-        let ret = libsodium_sys::crypto_sign_seed_keypair(
+    let seed = derive_seed(primary_key, namespace, name)?;
+    // SAFETY: the buffers have the sizes libsodium documents for keys and seed.
+    let ret = unsafe {
+        libsodium_sys::crypto_sign_seed_keypair(
             public_key.as_mut_ptr(),
             secret_key.as_mut_ptr(),
             seed.as_ptr(),
-        );
-        if ret != 0 {
-            return Err(Error::LibSodiumSignSeedKeypair(ret));
-        }
+        )
     };
+    if ret != 0 {
+        return Err(Error::LibSodiumSignSeedKeypair(ret));
+    }
     let signing_key = SigningKey::from_keypair_bytes(&secret_key.try_into().unwrap())?;
     let verifying_key = VerifyingKey::from_bytes(&public_key.try_into().unwrap())?;
     Ok(PartialKeypair {
@@ -140,7 +97,7 @@ fn check_derive_seed() -> Result<()> {
         189, 180, 85, 43, 11, 202, 208, 12, 156, 36, 122,
     ];
 
-    let result = unsafe { derive_seed(primary_key, &DEFAULT_NAMESPACE, name)? };
+    let result = derive_seed(primary_key, &DEFAULT_NAMESPACE, name)?;
 
     assert_eq!(result, expected);
     Ok(())

@@ -3,10 +3,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use hypercore::{Hypercore, HypercoreBuilder, PartialKeypair, Storage, VerifyingKey};
-use hypercore_protocol::discovery_key;
+use hypercore::{Hypercore, HypercoreBuilder, HypercoreError, Manifest, PartialKeypair, Storage};
+use hypercore_protocol::{discovery_key, Key};
 use rand::{rngs::SysRng, TryRng};
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::{Error, PrimaryKey, Result, CORES_DIR_NAME, PRIMARY_KEY_FILE_NAME};
 
@@ -78,16 +78,37 @@ fn get_all_core_dirs<P: AsRef<Path> + std::fmt::Debug + Clone>(
 
 pub(crate) struct StorageId(String);
 
-impl From<&VerifyingKey> for StorageId {
-    fn from(value: &VerifyingKey) -> Self {
-        let dk = discovery_key(value.as_bytes());
-        StorageId(data_encoding::HEXLOWER.encode(&dk))
+impl From<&Key> for StorageId {
+    fn from(core_key: &Key) -> Self {
+        StorageId(data_encoding::HEXLOWER.encode(&discovery_key(core_key)))
     }
 }
 
-impl From<&PartialKeypair> for StorageId {
-    fn from(value: &PartialKeypair) -> Self {
-        (&value.public).into()
+/// Which core to open, with what is known about it.
+#[derive(Debug)]
+pub(crate) enum CoreIdentity {
+    /// Only its key. It is made read-only if it is not stored yet.
+    Key(Key),
+    /// Its manifest, and the signer's key pair to make it writable.
+    Manifest {
+        manifest: Box<Manifest>,
+        key_pair: Option<Box<PartialKeypair>>,
+    },
+}
+
+impl CoreIdentity {
+    pub(crate) fn key(&self) -> Result<Key> {
+        match self {
+            CoreIdentity::Key(key) => Ok(*key),
+            CoreIdentity::Manifest { manifest, .. } => {
+                Ok(manifest.hash().map_err(HypercoreError::from)?)
+            }
+        }
+    }
+
+    /// Whether the caller holds the core's secret key, so expects to be able to write to it.
+    pub(crate) fn is_writable(&self) -> bool {
+        matches!(self, CoreIdentity::Manifest { key_pair: Some(key_pair), .. } if key_pair.secret.is_some())
     }
 }
 
@@ -111,25 +132,29 @@ impl StorageKind {
         StorageKind::Mem
     }
 
-    /// Gets or create a core.
-    /// The core is writable if the provide `PartialKeypair.secret.is_some()`.
+    /// Open a core, creating it if it is not stored yet.
     /// NB: A core should be controlled by only **one** store. This is insured by [`Corestore`]
     /// acceses this. Maybe we should also add a lock file.
-    pub async fn get_core_from_key_pair(&self, kp: PartialKeypair) -> Result<Hypercore> {
-        match self {
-            StorageKind::Mem => {
-                let s = Storage::new_memory().await?;
-                let hc = HypercoreBuilder::new(s).key_pair(kp).build().await?;
-                Ok(hc)
-            }
+    pub(crate) async fn open_core(&self, identity: CoreIdentity) -> Result<Hypercore> {
+        let storage = match self {
+            StorageKind::Mem => Storage::new_memory().await?,
             StorageKind::Disk(path) => {
-                let path_to_storage = get_storage_root(&kp);
-                let full_path = path.join(path_to_storage);
-                let s = Storage::new_disk(&full_path, false).await?;
-                let hc = HypercoreBuilder::new(s).key_pair(kp).build().await?;
-                Ok(hc)
+                let full_path = path.join(get_storage_root(&identity.key()?));
+                Storage::new_disk(&full_path, false).await?
             }
-        }
+        };
+        let builder = HypercoreBuilder::new(storage);
+        let builder = match identity {
+            CoreIdentity::Key(key) => builder.key(key),
+            CoreIdentity::Manifest { manifest, key_pair } => {
+                let builder = builder.manifest(*manifest);
+                match key_pair {
+                    Some(key_pair) => builder.key_pair(*key_pair),
+                    None => builder,
+                }
+            }
+        };
+        Ok(builder.build().await?)
     }
 
     /// Get or create the primary key. This gets a slightly complicated:
@@ -176,8 +201,14 @@ impl StorageKind {
                 let cores_dir_path = path.join(CORES_DIR_NAME);
                 for core_path in get_all_core_dirs(cores_dir_path) {
                     let s = Storage::new_disk(&core_path, false).await?;
-                    let hc = HypercoreBuilder::new(s).build().await?;
-                    out.push(hc);
+                    match HypercoreBuilder::new(s).open(true).build().await {
+                        Ok(core) => out.push(core),
+                        // Its creation was interrupted. Asking for the core finishes the job.
+                        Err(HypercoreError::EmptyStorage { .. }) => {
+                            warn!(?core_path, "skipping a core directory with nothing in it");
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
                 }
                 Ok(out)
             }
