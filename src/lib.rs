@@ -14,17 +14,17 @@ mod keys;
 mod replicate;
 mod storage;
 use futures::future::{BoxFuture, FutureExt, Shared};
-use hypercore_protocol::{discovery_key, DiscoveryKey};
-use keys::{key_pair_from_name, DEFAULT_NAMESPACE};
+use hypercore_protocol::{discovery_key, DiscoveryKey, Key};
+use keys::{child_namespace, key_pair_from_name};
 use std::{
     collections::HashMap,
     sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
-use storage::StorageKind;
+use storage::{CoreIdentity, StorageKind};
 
 use hypercore::{
     hypercore_handshake::CipherTrait, replication::CoreMethodsError, Hypercore, HypercoreError,
-    PartialKeypair, VerifyingKey,
+    Manifest, PartialKeypair,
 };
 
 pub use builder::{CorestoreBuilder, CorestoreBuilderError};
@@ -67,6 +67,10 @@ pub enum Error {
     /// same error, so it is shared.
     #[error("error opening core: {0}")]
     Opening(Arc<Error>),
+    /// Asked to open a core with its secret key, but the store already has it as a read-only
+    /// replica, opened earlier from its key alone.
+    #[error("the store already has this core as a read-only replica")]
+    OpenedReadOnly,
     #[error("error from Ed25519 signature: {0}")]
     Ed25519Signature(#[from] hypercore::SignatureError),
 }
@@ -74,20 +78,15 @@ pub enum Error {
 type Result<T> = std::result::Result<T, Error>;
 
 mod events {
-    #![allow(unused)]
-
     use super::{Result, MAX_EVENT_QUEUE_CAPACITY};
-    use hypercore::VerifyingKey;
-    use hypercore_protocol::DiscoveryKey;
-    use tokio::sync::{broadcast, BarrierWaitResult};
+    use hypercore_protocol::Key;
+    use tokio::sync::broadcast;
 
     #[derive(Debug, Clone)]
     /// Coresstore events
     pub enum Event {
         /// A new core was added
-        CoreAdded(VerifyingKey),
-        /// Corestore is shutting down
-        Shutdown,
+        CoreAdded(Key),
     }
 
     #[derive(Debug, Clone)]
@@ -141,42 +140,40 @@ impl std::fmt::Debug for CachedCore {
 
 #[derive(Debug, Default)]
 struct CoreCache {
-    verifying_key_to_cores: HashMap<VerifyingKey, CachedCore>,
+    cores_by_key: HashMap<Key, CachedCore>,
 }
 
 impl CoreCache {
-    fn get(&self, verifying_key: &VerifyingKey) -> Option<CachedCore> {
-        self.verifying_key_to_cores.get(verifying_key).cloned()
+    fn get(&self, key: &Key) -> Option<CachedCore> {
+        self.cores_by_key.get(key).cloned()
     }
 
-    fn insert_ready(&mut self, verifying_key: VerifyingKey, core: Hypercore) {
-        self.verifying_key_to_cores
-            .insert(verifying_key, CachedCore::Ready(core));
+    fn insert_ready(&mut self, key: Key, core: Hypercore) {
+        self.cores_by_key.insert(key, CachedCore::Ready(core));
     }
 
-    fn insert_opening(&mut self, verifying_key: VerifyingKey, opening: OpeningCore) {
-        self.verifying_key_to_cores
-            .insert(verifying_key, CachedCore::Opening(opening));
+    fn insert_opening(&mut self, key: Key, opening: OpeningCore) {
+        self.cores_by_key.insert(key, CachedCore::Opening(opening));
     }
 
-    fn remove(&mut self, verifying_key: &VerifyingKey) {
-        self.verifying_key_to_cores.remove(verifying_key);
+    fn remove(&mut self, key: &Key) {
+        self.cores_by_key.remove(key);
     }
 
     /// The keys of every core that has finished opening.
-    fn verifying_keys(&self) -> Vec<VerifyingKey> {
-        self.verifying_key_to_cores
+    fn keys(&self) -> Vec<Key> {
+        self.cores_by_key
             .iter()
             .filter(|(_, cached)| matches!(cached, CachedCore::Ready(_)))
-            .map(|(vk, _)| *vk)
+            .map(|(key, _)| *key)
             .collect()
     }
 
-    /// TODO make this O(1) by storing a dk -> vk map
-    fn verifying_key_from_discovery_key(&self, dk: &DiscoveryKey) -> Option<VerifyingKey> {
-        self.verifying_keys()
+    /// TODO make this O(1) by storing a discovery key -> key map
+    fn key_from_discovery_key(&self, dk: &DiscoveryKey) -> Option<Key> {
+        self.keys()
             .into_iter()
-            .find(|vk| dk == &discovery_key(vk.as_bytes()))
+            .find(|key| dk == &discovery_key(key))
     }
 }
 
@@ -186,6 +183,8 @@ impl CoreCache {
 pub struct Corestore {
     ///  shared ref to corestore
     corestore: Arc<RwLock<builder::InnerCorstore>>,
+    /// What the names given to [`Corestore::get_from_name`] are relative to.
+    namespace: Namespace,
     /// The same event bus the inner store sends on, kept outside its lock so subscribing never
     /// waits for, or misses events because of, a store operation in progress.
     events: events::Events,
@@ -200,56 +199,84 @@ impl Corestore {
         self.corestore.write().expect("corestore lock poisoned")
     }
 
-    /// Get the [`VerifyingKey`] that corresponds to a [`DiscoveryKey`], among the cores that
+    /// Get the core key that corresponds to a [`DiscoveryKey`], among the cores that
     /// have finished opening.
-    pub fn verifying_key_from_discovery_key(&self, dk: &DiscoveryKey) -> Option<VerifyingKey> {
-        self.read().verifying_key_from_discovery_key(dk)
+    pub fn key_from_discovery_key(&self, dk: &DiscoveryKey) -> Option<Key> {
+        self.read().key_from_discovery_key(dk)
     }
 
-    /// The [`VerifyingKey`]s of every core that has finished opening.
-    pub(crate) fn verifying_keys(&self) -> Vec<VerifyingKey> {
-        self.read().verifying_keys()
+    /// The keys of every core that has finished opening.
+    pub(crate) fn keys(&self) -> Vec<Key> {
+        self.read().keys()
     }
 
-    /// Get a hypercore by name. If the core does not exist, create it.
+    /// This store, with names that are separate from those in any other namespace: the same name
+    /// gives another core in each. Namespaces nest. They share everything else, so any of them
+    /// replicates and opens by key the cores of all. JS `store.namespace(name)`.
+    pub fn namespace(&self, name: &str) -> Result<Corestore> {
+        Ok(Corestore {
+            namespace: child_namespace(&self.namespace, name)?,
+            ..self.clone()
+        })
+    }
+
+    /// Get the writable core with this name in this store's namespace, creating it if it does not
+    /// exist. JS `store.get({ name })`.
     pub async fn get_from_name(&self, name: &str) -> Result<Hypercore> {
         let primary_key = self.read().primary_key();
-        let key_pair = key_pair_from_name(primary_key, &DEFAULT_NAMESPACE, name)?;
-        self.get_core(key_pair).await
+        let key_pair = key_pair_from_name(primary_key, &self.namespace, name)?;
+        let manifest = Manifest::default_signer(key_pair.public.to_bytes());
+        self.get_from_manifest(manifest, Some(key_pair)).await
     }
 
-    /// Get a core from its [`VerifyingKey`]. With no secret key, it is read-only.
-    pub async fn get_from_verifying_key(&self, verifying_key: &VerifyingKey) -> Result<Hypercore> {
-        self.get_core(PartialKeypair {
-            public: *verifying_key,
-            secret: None,
+    /// Get a core from its key. If the store does not have it yet, it is a read-only replica that
+    /// learns the rest from peers. JS `store.get({ key })`.
+    pub async fn get_from_key(&self, key: &Key) -> Result<Hypercore> {
+        self.get_core(CoreIdentity::Key(*key)).await
+    }
+
+    /// Get the core whose key is the hash of `manifest`, creating it if it does not exist. It is
+    /// writable if `key_pair` is the manifest's signer and has its secret key. JS
+    /// `store.get({ manifest, keyPair })`.
+    pub async fn get_from_manifest(
+        &self,
+        manifest: Manifest,
+        key_pair: Option<PartialKeypair>,
+    ) -> Result<Hypercore> {
+        self.get_core(CoreIdentity::Manifest {
+            manifest: Box::new(manifest),
+            key_pair: key_pair.map(Box::new),
         })
         .await
     }
 
-    /// Get the core for `key_pair`, creating it if needed. Callers asking for a core that is
-    /// already being created wait on that same creation, so a key never gets two cores, and
-    /// the lock is never held while a core is being created.
-    async fn get_core(&self, key_pair: PartialKeypair) -> Result<Hypercore> {
-        let verifying_key = key_pair.public;
+    /// [`Self::open_or_join`], failing if the core turns out less writable than asked for.
+    async fn get_core(&self, identity: CoreIdentity) -> Result<Hypercore> {
+        let must_be_writable = identity.is_writable();
+        let core = self.open_or_join(identity).await?;
+        if must_be_writable && !core.info().writeable {
+            return Err(Error::OpenedReadOnly);
+        }
+        Ok(core)
+    }
+
+    /// Open the core, creating it if needed. Callers asking for a core that is already being
+    /// opened wait on that same opening, so a key never gets two cores, and the lock is never held
+    /// while a core is being opened.
+    async fn open_or_join(&self, identity: CoreIdentity) -> Result<Hypercore> {
+        let key = identity.key()?;
         let opening = {
             let mut inner = self.write();
-            match inner.core_cache.get(&verifying_key) {
+            match inner.core_cache.get(&key) {
                 Some(CachedCore::Ready(core)) => return Ok(core),
                 Some(CachedCore::Opening(opening)) => opening,
                 None => {
                     let storage = inner.storage().clone();
-                    let opening = async move {
-                        storage
-                            .get_core_from_key_pair(key_pair)
-                            .await
-                            .map_err(Arc::new)
-                    }
-                    .boxed()
-                    .shared();
-                    inner
-                        .core_cache
-                        .insert_opening(verifying_key, opening.clone());
+                    let opening =
+                        async move { storage.open_core(identity).await.map_err(Arc::new) }
+                            .boxed()
+                            .shared();
+                    inner.core_cache.insert_opening(key, opening.clone());
                     opening
                 }
             }
@@ -261,24 +288,24 @@ impl Corestore {
         let newly_ready = {
             let mut inner = self.write();
             let still_opening = matches!(
-                inner.core_cache.get(&verifying_key),
+                inner.core_cache.get(&key),
                 Some(CachedCore::Opening(current)) if current.ptr_eq(&opening)
             );
             match &opened {
                 Ok(core) if still_opening => {
-                    inner.core_cache.insert_ready(verifying_key, core.clone());
+                    inner.core_cache.insert_ready(key, core.clone());
                     true
                 }
                 // Forget the failure, so asking again retries.
                 Err(_) if still_opening => {
-                    inner.core_cache.remove(&verifying_key);
+                    inner.core_cache.remove(&key);
                     false
                 }
                 _ => false,
             }
         };
         if newly_ready {
-            let _ = self.events.send(CorestoreEvents::CoreAdded(verifying_key));
+            let _ = self.events.send(CorestoreEvents::CoreAdded(key));
         }
         opened.map_err(Error::Opening)
     }
@@ -363,12 +390,12 @@ mod test {
             let store = Corestore::new_disk(&dir).await?;
             let core = store.get_from_name("feed").await?;
             core.append(b"hello").await?;
-            core.key_pair().public
+            core.key()
         };
 
         let store = Corestore::new_disk(&dir).await?;
         let core = store.get_from_name("feed").await?;
-        assert_eq!(core.key_pair().public, key, "named core changed identity");
+        assert_eq!(core.key(), key, "named core changed identity");
         assert_eq!(core.get(0).await?.as_deref(), Some(&b"hello"[..]));
         Ok(())
     }
@@ -413,12 +440,12 @@ mod test {
         let hc = cs.get_from_name("foo").await?;
         hc.append(b"hello").await?;
         assert_eq!(hc.get(0).await?, Some(b"hello".to_vec()));
-        let vk = hc.key_pair().public;
+        let key = hc.key();
 
-        let core_path = storage_dir.path().join(get_storage_root(&vk));
+        let core_path = storage_dir.path().join(get_storage_root(&key));
         assert!(core_path.exists());
 
-        let hc2 = cs.get_from_verifying_key(&vk).await?;
+        let hc2 = cs.get_from_key(&key).await?;
         assert_eq!(hc2.get(0).await?, Some(b"hello".to_vec()));
         Ok(())
     }
@@ -469,8 +496,8 @@ mod test {
         let (a, b) = create_connected_streams();
         let name = "foo";
         let core_a = cs_a.get_from_name(name).await?;
-        let vk = core_a.key_pair().public;
-        let core_b = cs_b.get_from_verifying_key(&vk).await?;
+        let key = core_a.key();
+        let core_b = cs_b.get_from_key(&key).await?;
 
         core_a.append(b"hello").await?;
         let before_replicating = core_b
@@ -500,8 +527,8 @@ mod test {
         let core_a = cs_a.get_from_name(name).await?;
         core_a.append(b"hello").await?;
 
-        let vk = core_a.key_pair().public;
-        let core_b = cs_b.get_from_verifying_key(&vk).await?;
+        let key = core_a.key();
+        let core_b = cs_b.get_from_key(&key).await?;
 
         core_a.append(b"world").await?;
         assert_eq!(replicated_block(&core_b, 0).await?, b"hello");
@@ -522,9 +549,7 @@ mod test {
         // A core both sides have from the start, standing in for `hrss`'s keys core.
         let bootstrap_a = cs_a.get_from_name("bootstrap").await?;
         bootstrap_a.append(b"bootstrap").await?;
-        let bootstrap_b = cs_b
-            .get_from_verifying_key(&bootstrap_a.key_pair().public)
-            .await?;
+        let bootstrap_b = cs_b.get_from_key(&bootstrap_a.key()).await?;
         let late_a = cs_a.get_from_name("late").await?;
         late_a.append(b"late hello").await?;
 
@@ -532,9 +557,7 @@ mod test {
         tokio::spawn(cs_b.replicate(b));
         assert_eq!(replicated_block(&bootstrap_b, 0).await?, b"bootstrap");
 
-        let late_b = cs_b
-            .get_from_verifying_key(&late_a.key_pair().public)
-            .await?;
+        let late_b = cs_b.get_from_key(&late_a.key()).await?;
 
         // Times out if the late core never gets a channel.
         assert_eq!(replicated_block(&late_b, 0).await?, b"late hello");
@@ -566,10 +589,10 @@ mod test {
 
         let (first, second) =
             tokio::join!(store.get_from_name("feed"), store.get_from_name("feed"));
-        let vk = first?.key_pair().public;
+        let key = first?.key();
         second?;
 
-        assert!(matches!(events.try_recv(), Ok(CorestoreEvents::CoreAdded(added)) if added == vk));
+        assert!(matches!(events.try_recv(), Ok(CorestoreEvents::CoreAdded(added)) if added == key));
         assert!(events.try_recv().is_err(), "announced only once");
         Ok(())
     }
@@ -578,9 +601,12 @@ mod test {
     async fn a_failed_open_can_be_retried() -> Result<()> {
         let tmp = tempfile::tempdir().expect("tempdir");
         let store = Corestore::new_disk(tmp.path()).await?;
-        let key_pair = key_pair_from_name(store.read().primary_key(), &DEFAULT_NAMESPACE, "feed")?;
+        let key_pair = key_pair_from_name(store.read().primary_key(), &store.namespace, "feed")?;
+        let key = Manifest::default_signer(key_pair.public.to_bytes())
+            .hash()
+            .unwrap();
         // A file where the core's storage directory should go.
-        let blocker = tmp.path().join(get_storage_root(&key_pair));
+        let blocker = tmp.path().join(get_storage_root(&key));
         std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
         std::fs::write(&blocker, b"not a directory").unwrap();
 
@@ -589,13 +615,13 @@ mod test {
             Err(Error::Opening(_))
         ));
         assert!(
-            store.read().core_cache.get(&key_pair.public).is_none(),
+            store.read().core_cache.get(&key).is_none(),
             "a failure is not cached"
         );
 
         std::fs::remove_file(&blocker).unwrap();
         let core = store.get_from_name("feed").await?;
-        assert_eq!(core.key_pair().public, key_pair.public);
+        assert_eq!(core.key(), key);
         Ok(())
     }
 
@@ -609,12 +635,8 @@ mod test {
         foo_a.append(b"foo hello").await?;
         bar_a.append(b"bar hello").await?;
 
-        let foo_b = cs_b
-            .get_from_verifying_key(&foo_a.key_pair().public)
-            .await?;
-        let bar_b = cs_b
-            .get_from_verifying_key(&bar_a.key_pair().public)
-            .await?;
+        let foo_b = cs_b.get_from_key(&foo_a.key()).await?;
+        let bar_b = cs_b.get_from_key(&bar_a.key()).await?;
 
         // Only one connection for both cores.
         tokio::spawn(cs_a.replicate(a));
@@ -622,6 +644,90 @@ mod test {
 
         assert_eq!(replicated_block(&foo_b, 0).await?, b"foo hello");
         assert_eq!(replicated_block(&bar_b, 0).await?, b"bar hello");
+        Ok(())
+    }
+
+    /// A namespace separates names and nothing else.
+    #[tokio::test]
+    async fn namespaces_separate_names_and_share_cores() -> Result<()> {
+        let store = Corestore::new_mem().await;
+        let drive = store.namespace("drive")?;
+        let core = drive.get_from_name("db").await?;
+        core.append(b"hello").await?;
+
+        let others = [
+            store.clone(),
+            store.namespace("other")?,
+            drive.namespace("drive")?,
+        ];
+        for other in others {
+            assert_ne!(other.get_from_name("db").await?.key(), core.key());
+        }
+        let same_namespace = store.namespace("drive")?;
+        assert_eq!(same_namespace.get_from_name("db").await?.info().length, 1);
+        assert_eq!(store.get_from_key(&core.key()).await?.info().length, 1);
+        Ok(())
+    }
+
+    /// Hyperdrive's blobs core: signed by the key pair of the drive's first core, with a manifest
+    /// of its own.
+    #[tokio::test]
+    async fn a_core_from_a_manifest_is_writable_with_its_key_pair() -> Result<()> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Corestore::new_disk(dir.path()).await?;
+        let db = store.get_from_name("db").await?;
+        let mut manifest = db.manifest().unwrap();
+        manifest.signers[0].namespace = [7; 32];
+
+        let blobs = store
+            .get_from_manifest(manifest.clone(), db.key_pair())
+            .await?;
+        assert_eq!(blobs.key(), manifest.hash().unwrap());
+        assert_ne!(blobs.key(), db.key());
+        blobs.append(b"blob").await?;
+        let key = blobs.key();
+        drop((store, db, blobs));
+
+        // Stored with its key pair, so the key alone opens it writable again.
+        let store = Corestore::new_disk(dir.path()).await?;
+        let blobs = store.get_from_key(&key).await?;
+        blobs.append(b"another").await?;
+        assert_eq!(blobs.info().length, 2);
+        Ok(())
+    }
+
+    /// The caller wants to write, so must hear that it can't.
+    #[tokio::test]
+    async fn a_core_already_open_read_only_is_not_returned_as_writable() -> Result<()> {
+        let elsewhere = Corestore::new_mem().await.get_from_name("db").await?;
+        let (manifest, key_pair) = (elsewhere.manifest().unwrap(), elsewhere.key_pair());
+        let store = Corestore::new_mem().await;
+        store.get_from_key(&elsewhere.key()).await?;
+        assert!(matches!(
+            store.get_from_manifest(manifest, key_pair).await,
+            Err(Error::OpenedReadOnly)
+        ));
+        Ok(())
+    }
+
+    /// If the process dies while making a core, its directory is left empty. The store still opens,
+    /// and the name still gives the same core.
+    #[tokio::test]
+    async fn a_core_whose_creation_was_interrupted_is_created_again() -> Result<()> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = Corestore::new_disk(dir.path())
+            .await?
+            .get_from_name("feed")
+            .await?
+            .key();
+        let oplog = dir.path().join(get_storage_root(&key)).join("oplog");
+        std::fs::write(&oplog, b"").unwrap();
+
+        let store = Corestore::new_disk(dir.path()).await?;
+        assert_eq!(store.keys(), Vec::<Key>::new());
+        let core = store.get_from_name("feed").await?;
+        assert_eq!(core.key(), key);
+        core.append(b"hello").await?;
         Ok(())
     }
 }
