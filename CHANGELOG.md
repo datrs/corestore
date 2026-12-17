@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `hypercore-protocol` bumped to 0.10.0.
 - **Breaking:** named cores are the ones JS corestore 7 makes: a core's key is the hash of its
   manifest, not its public key. The same name gives another, empty core than in 0.2.0. Cores
   already on disk are still opened by the key they had.
